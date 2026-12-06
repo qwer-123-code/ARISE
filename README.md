@@ -1,8 +1,10 @@
 # ARISE
 
-Core implementation of **ARISE: Seeing Beyond the Modality Gap in Optical–SAR Change Detection**.
+**ARISE: Seeing Beyond the Modality Gap in Optical–SAR Change Detection**
 
-[Model configuration](models/paper.py) implements the architecture and objective described in the manuscript. The example initializes random weights. It does not include the original training runs, datasets, or checkpoints and cannot reproduce benchmark scores on its own. The full code and experimental configurations will be made publicly available upon acceptance.
+We provide the core implementation of ARISE. The full code and experimental configurations will be made publicly available upon acceptance.
+
+[Model configuration](models/paper.py) implements the architecture and objective described in the manuscript. The example initializes random weights. It does not include the original training runs, datasets, or checkpoints and cannot reproduce benchmark scores on its own.
 
 ## Installation
 
