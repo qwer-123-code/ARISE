@@ -21,8 +21,8 @@ class F2HeavyV1FrequencyAdapter(nn.Module):
     def __init__(self,
                  channels,
                  reduction=4,
-                 freq_mix=0.5,
-                 init_scale=0.1,
+                 freq_mix=0.25,
+                 init_scale=0.08,
                  use_delta=True,
                  mlp_expand=2,
                  cut1_init=0.08,
@@ -208,6 +208,7 @@ class IA_MixVisionTransformer_MoE(MixVisionTransformer):
                 )
             self.ccs.append(MODELS.build(ia_cfg))
         self.ccs = nn.ModuleList(self.ccs)
+        self.last_routing = {}
         stage_channels = [self.embed_dims * head for head in self.num_heads]
         if self.use_f_adapter:
             self.f_adapters, self.f_adapter_apply_to = _build_f_adapters(
@@ -241,6 +242,8 @@ class IA_MixVisionTransformer_MoE(MixVisionTransformer):
         return x1, x2
 
     def forward(self, x1, x2, branch_modality=None):
+        # The two calls share router weights but have different token scores.
+        self.last_routing = {}
         outs = []
         total_gate_loss = 0  # 用于存储所有MoE模块的gate_loss
         total_uncertainty_loss = 0
@@ -266,9 +269,14 @@ class IA_MixVisionTransformer_MoE(MixVisionTransformer):
                 x1_result = self.ccs[i](x1)
                 if isinstance(self.ccs[i], UGMoE_layer):
                     uncertainty_1 = self.ccs[i].last_uncertainty
+                    if not self.training:
+                        self.last_routing[i] = {
+                            'optical': self.ccs[i].routing_maps(x1.shape[:3])}
                 x2_result = self.ccs[i](x2)
                 if isinstance(self.ccs[i], UGMoE_layer):
                     uncertainty_2 = self.ccs[i].last_uncertainty
+                    if not self.training:
+                        self.last_routing[i]['sar'] = self.ccs[i].routing_maps(x2.shape[:3])
                 if len(x1_result) == 3:
                     x1, gate_loss1, uncertainty_loss1 = x1_result
                     x2, gate_loss2, uncertainty_loss2 = x2_result
@@ -321,8 +329,11 @@ class MoE_layer(nn.Module):
         self.k = moe_cfg['top_k']
 
         # 动态加载 pw_conv
-        if isinstance(moe_cfg['pw_conv'], str):
-            moe_cfg['pw_conv'] = eval(moe_cfg['pw_conv'])
+        pw_conv = moe_cfg['pw_conv']
+        if isinstance(pw_conv, str):
+            if pw_conv not in ('nn.Linear', 'torch.nn.Linear', 'Linear'):
+                raise ValueError('Pass nn.Linear or a callable pointwise layer.')
+            pw_conv = nn.Linear
 
         # 实例化专家
         self.gating = moe_cfg['gating']
@@ -330,7 +341,7 @@ class MoE_layer(nn.Module):
             FFN(
                 in_channels=self.input_size,
                 mid_channels=moe_cfg['mid_channels'],
-                pw_conv=moe_cfg['pw_conv'],
+                pw_conv=pw_conv,
                 act_cfg=moe_cfg['act_cfg'],
                 use_grn=moe_cfg['use_grn']
             ) for i in range(self.num_experts)
@@ -384,21 +395,6 @@ class MoE_layer(nn.Module):
         prob_if_out = normal.cdf((clean_values - threshold_if_out)/noise_stddev)
         prob = torch.where(is_in, prob_if_in, prob_if_out)
         return prob
-
-    def random_k_gating(self, features, train):
-        if train:
-            idx = torch.randint(0, self.num_experts, 1)
-            results = self.experts[idx](features)
-
-        else:
-            results = []
-            for i in range(self.num_experts):
-                tmp = self.num_experts[i](features)
-                results.append(tmp)
-
-            results = torch.stack(results, dim=0).mean(dim=0)
-
-        return results
 
     def noisy_top_k_gating(self, x, train, noise_epsilon=1e-2):
         if self.gating == 'linear':
@@ -482,6 +478,15 @@ class UGMoE_layer(MoE_layer):
         self.last_gates = None
         self.last_uncertainty = None
         self.last_k_map = None
+
+    def routing_maps(self, shape):
+        """Return detached maps for the most recent evaluation call (N, H, W)."""
+        if self.training or self.last_gates is None:
+            raise RuntimeError('Run an evaluation forward pass before reading routing maps.')
+        return dict(
+            guidance=self.last_uncertainty.detach().reshape(*shape),
+            count=self.last_k_map.detach().reshape(*shape),
+            weights=self.last_gates.detach().reshape(*shape, self.num_experts))
 
     def _init_uncertainty_weights(self):
         nn.init.zeros_(self.w_uncertainty.weight)

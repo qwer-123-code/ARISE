@@ -352,23 +352,30 @@ class SiamEncoderDecoder(BaseSegmentor):
         return seg_logit
 
     def aug_test(self, inputs, batch_img_metas, rescale=True):
-        """Test with augmentations.
-
-        Only rescale=True is supported.
-        """
-        # aug_test rescale all imgs back to ori_shape for now
-        assert rescale
-        # to save memory, we get augmented seg logit inplace
-        seg_logit = self.inference(inputs[0], batch_img_metas[0], rescale)
-        for i in range(1, len(inputs)):
-            cur_seg_logit = self.inference(inputs[i], batch_img_metas[i],
-                                           rescale)
-            seg_logit += cur_seg_logit
-        seg_logit /= len(inputs)
-        seg_pred = seg_logit.argmax(dim=1)
-        # unravel batch dim
-        seg_pred = list(seg_pred)
-        return seg_pred
+        """Average probabilities after undoing padding, flips and scaling."""
+        if not rescale:
+            raise ValueError('Augmented predictions must be aligned to the original image.')
+        if not inputs or len(inputs) != len(batch_img_metas):
+            raise ValueError('Supply one metadata batch per augmented view.')
+        batch = len(inputs[0])
+        if not batch:
+            raise ValueError('Empty augmentation batch.')
+        totals = [None] * batch
+        for view, metas in zip(inputs, batch_img_metas):
+            if len(view) != batch or len(metas) != batch:
+                raise ValueError('All views must contain the same batch of images.')
+            samples = [SegDataSample(metainfo=meta) for meta in metas]
+            for i, result in enumerate(self.predict(view, samples)):
+                logits = result.seg_logits.data.float()
+                # postprocess_result already applies sigmoid for one output channel.
+                prob = logits.softmax(dim=0) if logits.shape[0] > 1 else logits
+                if totals[i] is not None and totals[i].shape != prob.shape:
+                    raise ValueError('Inconsistent original image shapes across views.')
+                totals[i] = prob if totals[i] is None else totals[i] + prob
+        if self.out_channels == 1:
+            return [(total[0] / len(inputs) > self.decode_head.threshold).long()
+                    for total in totals]
+        return [(total / len(inputs)).argmax(dim=0) for total in totals]
 
     def postprocess_result(self,
                            seg_logits: Tensor,
