@@ -1,0 +1,10 @@
+This repository contains the ARISE core implementation for optical-SAR change detection.
+
+The Open-CD-derived source files retain their original copyright notices.
+Open-CD: https://github.com/likyoo/open-cd
+Copyright (c) Open-CD contributors.
+
+The Apache License 2.0 supplied with that source is retained in LICENSE.
+OpenMMLab components are installed as dependencies, not vendored here.
+
+Original dataset images and pretrained/trained checkpoints are not included.
