@@ -1,9 +1,9 @@
 # Copyright (c) Open-CD. All rights reserved.
 """Cell-gate sub-cell placement on ``MLPSegHead``.
 
-The finest decision the stock head can make sits on the H/4 grid (64x64 for a
-256 px tile). One cell is a 4x4 block of output pixels, filled by bilinear
-interpolation. A stroke thinner than that cell has no place to sit inside it.
+The stock head predicts coarse logits on a fixed grid (128x128 in ARISE).
+SCG pools the coarse class margin onto the H/4 by W/4 grid to guide one
+correction per 4x4 input cell. The baseline is the bilinearly upsampled logits.
 
 This head leaves uniform cells on that interpolation. A cell is refined only
 when a continuous gate opens, and the gate has no learned scale that could
@@ -20,7 +20,7 @@ at 0.5, so a uniform cell lands near 0 rather than at a log-sum-exp floor.
 The coarse margin is detached before the gate, so opening the gate cannot
 push the stock head toward "uncertain everywhere".
 
-The residual reads that cell's own 4x4 raw patch, its coarse margin, and the
+The residual reads that cell's own 4x4 input patch, its coarse margin, and the
 four neighbouring margins. The last linear is zero-initialised, so step 0 is
 still the bilinear upsample of the stock head. The mix scale starts away from
 0: if both the last linear and the scale start at 0, the product has no
@@ -38,6 +38,32 @@ from mmseg.models.utils import resize
 
 from opencd.registry import MODELS
 from .mlpseg_head import MLPSegHead
+
+
+@MODELS.register_module()
+class ChangeClassDiceLoss(nn.Module):
+    """Per-image softmax Dice for the changed class of a binary mask."""
+
+    def __init__(self, loss_weight=1.0):
+        super().__init__()
+        self.loss_weight = float(loss_weight)
+
+    @property
+    def loss_name(self):
+        return 'loss_change_dice'
+
+    def forward(self, logits, target, weight=None, ignore_index=255):
+        if weight is not None:
+            raise ValueError('ChangeClassDiceLoss expects all valid pixels and no sampler.')
+        valid = target.ne(ignore_index)
+        changed = (target.eq(1) & valid).flatten(1)
+        probability = logits.float().softmax(dim=1)[:, 1]
+        probability = probability.masked_fill(~valid, 0).flatten(1)
+        intersection = (probability * changed).sum(dim=1)
+        denominator = probability.sum(dim=1) + changed.sum(dim=1)
+        epsilon = 1e-6
+        dice = (2 * intersection + epsilon) / (denominator + epsilon)
+        return self.loss_weight * (1 - dice).mean()
 
 
 def _neighbor_mean_abs(margin):
@@ -90,7 +116,9 @@ class CellGateMLPSegHead(MLPSegHead):
             segmentation loss, and stop the cell residual from sending
             gradient into that map. The residual is added on top of a
             detached coarse map, so the shared backbone keeps the four-path
-            objective. Default off, which is the jointly trained head.
+            objective. Used by historical presets.
+        coarse_loss_weight (float): Weight of the coarse segmentation loss
+            when training both predictions end to end. ARISE uses 0.5.
     """
 
     requires_image = True
@@ -107,6 +135,7 @@ class CellGateMLPSegHead(MLPSegHead):
                  bound_residual=False,
                  use_cell_feat=False,
                  freeze_coarse=False,
+                 coarse_loss_weight=0.0,
                  **kwargs):
         super().__init__(out_size=out_size, **kwargs)
         if self.num_classes < 2:
@@ -121,8 +150,11 @@ class CellGateMLPSegHead(MLPSegHead):
         self.bound_residual = bool(bound_residual)
         self.use_cell_feat = bool(use_cell_feat)
         self.freeze_coarse = bool(freeze_coarse)
+        self.coarse_loss_weight = float(coarse_loss_weight)
+        if self.coarse_loss_weight and (self.anchor_coarse or self.freeze_coarse):
+            raise ValueError('Joint coarse supervision requires a trainable, attached coarse head.')
 
-        # Raw 4x4 patch, this cell's margin, and the four neighbouring margins.
+        # The input patch, this cell's margin, and the four neighbouring margins.
         # Optional: the fused feature already computed on this H/4 cell.
         in_dim = self.img_channels * self.cell * self.cell + 5
         if self.use_cell_feat:
@@ -270,11 +302,16 @@ class CellGateMLPSegHead(MLPSegHead):
         return refined
 
     def loss(self, inputs, batch_data_samples, train_cfg):
-        if not self.anchor_coarse:
+        if not (self.anchor_coarse or self.coarse_loss_weight):
             return super().loss(inputs, batch_data_samples, train_cfg)
-        logits, refined = self._refine(inputs, detach_coarse=True)
-        losses = self.loss_by_feat(logits, batch_data_samples)
-        extra = self.loss_by_feat(refined, batch_data_samples)
-        for key, value in extra.items():
-            losses['refine_' + key] = value
-        return losses
+        coarse, refined = self._refine(inputs, detach_coarse=self.anchor_coarse)
+        coarse_losses = self.loss_by_feat(coarse, batch_data_samples)
+        refined_losses = self.loss_by_feat(refined, batch_data_samples)
+        if self.anchor_coarse:
+            coarse_losses.update({'refine_' + key: value for key, value in refined_losses.items()})
+            return coarse_losses
+        for key, value in coarse_losses.items():
+            if key.startswith('loss_'):
+                value = self.coarse_loss_weight * value
+            refined_losses['coarse_' + key] = value
+        return refined_losses
